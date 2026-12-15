@@ -13,7 +13,7 @@
 //!    and it is consulted for every release, also while the layer stands down, and by the key's own identity: Ctrl pressed in between
 //!    does not change which key a release is).
 //! 3. Alt, the Windows keys and the modifiers themselves are never swallowed, neither pressed nor released. Win+anything passes.
-//! 4. Events a program sent (injected) are ignored: the layer never answers its own mask key nor the dock's Start button.
+//! 4. Injected events pass except for Win+E while rustyfiles owns the shortcut. The mask key and the dock's Start tap still pass.
 //! 5. When the switcher could not be opened the chord is given up at once: Alt+Tab goes to Windows until Alt is released.
 //! 6. LOG ONLY (`RUSTYFILES_KEYS_LOG_ONLY=1`): the layer decides and posts, so that the interface can log, but swallows nothing and
 //!    sends no mask key.
@@ -59,6 +59,10 @@ pub struct KeyLayer {
     /// The switcher could not be opened: Alt+Tab passes until Alt is released.
     given_up: bool,
     held: Held,
+    // Mouse Without Borders injects both keys. Keep them separate from physical shortcuts and Start taps.
+    injected_win: [bool; 2],
+    // While E is held, remember whether its first press was swallowed.
+    injected_e: Option<bool>,
     /// The keys whose press was swallowed and whose release is still to come, indexed by `combo_slot`.
     combo_down: [bool; 21],
     /// The mask key was sent for the current Windows-key hold because a chord of ours took a key.
@@ -78,6 +82,8 @@ impl KeyLayer {
             seq: 0,
             given_up: false,
             held: Held { lwin: win_left, rwin: win_right, ..Held::default() },
+            injected_win: [false; 2],
+            injected_e: None,
             combo_down: [false; 21],
             combo_masked: false,
             probe: None,
@@ -114,6 +120,44 @@ impl KeyLayer {
         let stand_down = self.shared.standing_down();
         let stale = self.shared.stale();
         let log_only = self.shared.log_only();
+
+        // Software input does not identify its sender. Keep this exception to Win+E
+        // and exclude events from lower-integrity processes.
+        const LLKHF_LOWER_IL_INJECTED: u32 = 0x02;
+        if k.injected() && k.flags & LLKHF_LOWER_IL_INJECTED == 0 {
+            if k.vk == VK_E {
+                // An injected pulse still cancels a pending physical Win tap.
+                self.win.feed(k.vk, k.down, true, false);
+            }
+            match k.vk {
+                VK_LWIN => self.injected_win[0] = k.down,
+                VK_RWIN => self.injected_win[1] = k.down,
+                VK_E if !k.down => return self.injected_e.take().unwrap_or(false),
+                VK_E => {
+                    if let Some(taken) = self.injected_e {
+                        return taken;
+                    }
+                    self.injected_e = Some(false);
+                    let owns_win_e = self.shared.win_e_on() || (self.shared.win_on() && self.shared.combos_on());
+                    if !self.injected_win.contains(&true) || stale || !owns_win_e
+                        || k.mods.shift() || k.mods.ctrl() || k.flags & LLKHF_ALTDOWN != 0 {
+                        return false;
+                    }
+                    // A lost Win release must not make ordinary remote typing open windows.
+                    if let Some(probe) = &self.probe {
+                        self.injected_win[0] &= probe.down(VK_LWIN);
+                        self.injected_win[1] &= probe.down(VK_RWIN);
+                    }
+                    if self.injected_win.contains(&true) {
+                        self.injected_e = Some(!log_only);
+                        self.send_mask(log_only);
+                        self.shared.post(Posted::WinCombo(super::machine::Combo::Explorer));
+                        return !log_only;
+                    }
+                }
+                _ => {}
+            }
+        }
 
         // ---- the keys of Win+E / Win+D that were taken: their repeats and their release follow their press, whatever state the layer is in
         if let Some(slot) = combo_slot(k.vk)
@@ -370,6 +414,18 @@ mod tests {
     }
 
     // ---------------------------------------------------------------- the Windows key
+
+    #[test]
+    fn injected_e_cancels_a_physical_win_tap_without_opening_a_window() {
+        let mut r = rig();
+        r.shared.set_win_e(true);
+        assert!(!r.win_down(VK_LWIN));
+        for down in [true, false] {
+            assert!(!r.feed.push_raw(VK_E, 0x12, LLKHF_INJECTED, down));
+        }
+        assert!(!r.win_up(VK_LWIN));
+        assert!(r.posted().is_empty());
+    }
 
     #[test]
     fn a_clean_tap_of_the_windows_key_sends_the_mask_once_posts_one_start_toggle_and_lets_both_events_pass() {
@@ -1389,5 +1445,75 @@ mod tests {
         assert!(!stale.feed.push_raw(VK_R, SCAN_R, 0, true), "probe says Win is up: R passes as typing");
         assert!(!stale.feed.push_raw(VK_R, SCAN_R, 0, false));
         assert_eq!(stale.posted(), vec![]);
+    }
+
+    #[test]
+    fn injected_win_e_opens_one_window_per_press_only_when_we_own_the_shortcut() {
+        use crate::winkey::machine::Combo;
+        for (default_manager, shell, taken) in [(false, false, false), (true, false, true), (false, true, true)] {
+            let mut r = rig_with(shell, false, false);
+            r.shared.set_combos(shell);
+            r.shared.set_win_e(default_manager);
+            assert!(!r.feed.push_raw(VK_LWIN, 0x5B, LLKHF_INJECTED, true));
+            for _ in 0..2 {
+                for down in [true, true, false] {
+                    assert_eq!(r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED, down), taken);
+                }
+                assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Explorer); usize::from(taken)]);
+            }
+            assert!(!r.feed.push_raw(VK_LWIN, 0x5B, LLKHF_INJECTED, false));
+            assert!(r.posted().is_empty());
+        }
+    }
+
+    #[test]
+    fn injected_e_held_before_win_and_injected_modified_chords_pass() {
+        let mut r = rig_with(false, false, false);
+        r.shared.set_win_e(true);
+        assert!(!r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED, true));
+        assert!(!r.feed.push_raw(VK_RWIN, 0x5C, LLKHF_INJECTED, true));
+        for down in [true, false] {
+            assert!(!r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED, down));
+        }
+        for modifier in [VK_LSHIFT, VK_LCONTROL] {
+            assert!(!r.feed.push_raw(modifier, 0, LLKHF_INJECTED, true));
+            for down in [true, false] {
+                assert!(!r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED, down));
+            }
+            assert!(!r.feed.push_raw(modifier, 0, LLKHF_INJECTED, false));
+        }
+        for extra in [ALT_DOWN, 0x02] {
+            for down in [true, false] {
+                assert!(!r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED | extra, down));
+            }
+        }
+        assert!(r.posted().is_empty());
+        assert_eq!(r.mask.sent(), 0);
+    }
+
+    #[test]
+    fn injected_e_passes_after_a_missed_win_release_or_a_stale_heartbeat() {
+        use crate::winkey::machine::Combo;
+        let probe = Arc::new(crate::winkey::fakes::FakeProbe::default());
+        let mut r = rig_probing(false, false, false, Some(probe.clone()));
+        r.shared.set_win_e(true);
+        assert!(!r.feed.push_raw(VK_RWIN, 0x5C, LLKHF_INJECTED, true));
+        probe.set(VK_RWIN, true);
+        for down in [true, false] {
+            assert!(r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED, down));
+        }
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Explorer)]);
+        probe.set(VK_RWIN, false);
+        for down in [true, false] {
+            assert!(!r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED, down));
+        }
+        assert!(!r.feed.push_raw(VK_RWIN, 0x5C, LLKHF_INJECTED, true));
+        probe.set(VK_RWIN, true);
+        r.clock.set(10_000 + STALE_AFTER_MS + 1);
+        for down in [true, false] {
+            assert!(!r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED, down));
+        }
+        assert!(r.posted().is_empty());
+        assert_eq!(r.mask.sent(), 1);
     }
 }
